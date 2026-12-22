@@ -34,6 +34,7 @@ import (
 
 	"github.com/google/uuid"
 	networkv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
+	rabbitmqv1 "github.com/openstack-k8s-operators/infra-operator/apis/rabbitmq/v1beta1"
 	topologyv1 "github.com/openstack-k8s-operators/infra-operator/apis/topology/v1beta1"
 	"github.com/openstack-k8s-operators/lib-common/modules/common/clusterdns"
 	"github.com/openstack-k8s-operators/lib-common/modules/common/util"
@@ -255,10 +256,7 @@ func getNeutronAPIControllerSuite(ml2MechanismDrivers []string) func() {
 						Name:      SecretName,
 						Namespace: namespace,
 					},
-					Data: map[string][]byte{
-						"NeutronPassword": []byte("12345678"),
-						"transport_url":   []byte("rabbit://user@svc:1234"),
-					},
+					Data: neutronServiceSecretData(),
 				}
 				Expect(k8sClient.Create(ctx, secret)).Should(Succeed())
 				SimulateTransportURLReady(apiTransportURLName)
@@ -316,6 +314,15 @@ func getNeutronAPIControllerSuite(ml2MechanismDrivers []string) func() {
 				Expect(string(th.GetSecret(externalSriovAgentSecret).Data[neutronapi.NeutronSriovAgentSecretKey])).Should(
 					ContainSubstring("transport_url = %s", transportURL))
 
+				// The queue-type dependent rabbit settings live in the
+				// snippet copied from the TransportURL secret; the test
+				// transport secret carries the classic (Mirrored) snippet.
+				infra.AssertOslomessagingSnippet(
+					externalSriovAgentSecret,
+					neutronapi.NeutronSriovAgentOslomessagingSnippetSecretKey,
+					rabbitmqv1.QueueTypeMirrored,
+				)
+
 				Eventually(func(g Gomega) {
 					NeutronAPI := GetNeutronAPI(neutronAPIName)
 					g.Expect(NeutronAPI.Status.Hash[externalSriovAgentSecret.Name]).NotTo(BeEmpty())
@@ -337,6 +344,15 @@ func getNeutronAPIControllerSuite(ml2MechanismDrivers []string) func() {
 				Expect(string(th.GetSecret(externalDhcpAgentSecret).Data[neutronapi.NeutronDhcpAgentSecretKey])).Should(
 					ContainSubstring("transport_url = %s", transportURL))
 
+				// The queue-type dependent rabbit settings live in the
+				// snippet copied from the TransportURL secret; the test
+				// transport secret carries the classic (Mirrored) snippet.
+				infra.AssertOslomessagingSnippet(
+					externalDhcpAgentSecret,
+					neutronapi.NeutronDhcpAgentOslomessagingSnippetSecretKey,
+					rabbitmqv1.QueueTypeMirrored,
+				)
+
 				Eventually(func(g Gomega) {
 					NeutronAPI := GetNeutronAPI(neutronAPIName)
 					g.Expect(NeutronAPI.Status.Hash[externalDhcpAgentSecret.Name]).NotTo(BeEmpty())
@@ -353,10 +369,7 @@ func getNeutronAPIControllerSuite(ml2MechanismDrivers []string) func() {
 						Name:      SecretName,
 						Namespace: namespace,
 					},
-					Data: map[string][]byte{
-						"NeutronPassword": []byte("12345678"),
-						"transport_url":   []byte("rabbit://user@svc:1234"),
-					},
+					Data: neutronServiceSecretData(),
 				}
 				Expect(k8sClient.Create(ctx, secret)).Should(Succeed())
 				DeferCleanup(k8sClient.Delete, ctx, secret)
@@ -864,47 +877,47 @@ func getNeutronAPIControllerSuite(ml2MechanismDrivers []string) func() {
 				}
 			})
 
-			It("should create a Secret for 01-neutron.conf with quorum queues config when transporturl has quorumqueues=true", func() {
+			It("renders the oslo_messaging.conf snippet matching the transporturl queue type", func() {
 				if isOVNEnabled {
 					DeferCleanup(DeleteOVNDBClusters, CreateOVNDBClusters(namespace))
 				}
 				keystoneAPI := keystone.CreateKeystoneAPI(namespace)
 				DeferCleanup(keystone.DeleteKeystoneAPI, keystoneAPI)
 
-				// Get the existing secret first to obtain the ResourceVersion
-				existingSecret := &corev1.Secret{}
-				secretKey := types.NamespacedName{
-					Name:      SecretName,
-					Namespace: namespace,
-				}
-				Expect(k8sClient.Get(ctx, secretKey, existingSecret)).Should(Succeed())
-
-				// Update the secret with quorumqueues=true
-				existingSecret.Data["quorumqueues"] = []byte("true")
-				Expect(k8sClient.Update(ctx, existingSecret)).Should(Succeed())
-
 				secret := types.NamespacedName{
 					Namespace: neutronAPIName.Namespace,
 					Name:      fmt.Sprintf("%s-%s", neutronAPIName.Name, "config"),
 				}
 
-				// Wait for the configuration to be regenerated after the secret update
+				// The queue-type dependent rabbit settings live in the
+				// snippet copied from the TransportURL secret; the test
+				// transport secret carries the classic (Mirrored) snippet.
+				infra.AssertOslomessagingSnippet(
+					secret,
+					neutronapi.OslomessagingSnippetFileName,
+					rabbitmqv1.QueueTypeMirrored,
+				)
+
+				// 01-neutron.conf no longer renders any queue-type settings.
 				Eventually(func(g Gomega) {
-					configData := th.GetSecret(secret)
-					g.Expect(configData).ShouldNot(BeNil())
-					conf := string(configData.Data["01-neutron.conf"])
-					g.Expect(conf).Should(ContainSubstring("[oslo_messaging_rabbit]"))
+					conf := string(th.GetSecret(secret).Data["01-neutron.conf"])
+					g.Expect(conf).ShouldNot(ContainSubstring("rabbit_quorum_queue"))
+					g.Expect(conf).ShouldNot(ContainSubstring("amqp_durable_queues"))
 				}, timeout, interval).Should(Succeed())
 
-				configData := th.GetSecret(secret)
-				Expect(configData).ShouldNot(BeNil())
-				conf := string(configData.Data["01-neutron.conf"])
+				// Enable quorum queues as the infra-operator TransportURL
+				// controller would on a queue type change.
+				infra.UpdateTransportURLSecretQueueType(types.NamespacedName{
+					Name:      SecretName,
+					Namespace: namespace,
+				}, rabbitmqv1.QueueTypeQuorum)
 
-				// Verify that the quorum queues configuration is present
-				Expect(conf).Should(ContainSubstring("[oslo_messaging_rabbit]"))
-				Expect(conf).Should(ContainSubstring("rabbit_quorum_queue=true"))
-				Expect(conf).Should(ContainSubstring("rabbit_transient_quorum_queue=true"))
-				Expect(conf).Should(ContainSubstring("amqp_durable_queues=true"))
+				// The snippet follows the new queue type
+				infra.AssertOslomessagingSnippet(
+					secret,
+					neutronapi.OslomessagingSnippetFileName,
+					rabbitmqv1.QueueTypeQuorum,
+				)
 			})
 
 			if isOVNEnabled {
@@ -1187,7 +1200,7 @@ func getNeutronAPIControllerSuite(ml2MechanismDrivers []string) func() {
 				Expect(httpdContainer.Name).To(Equal("neutron-httpd"))
 				Expect(httpdContainer.LivenessProbe.HTTPGet.Port.IntVal).To(Equal(int32(9696)))
 				Expect(httpdContainer.ReadinessProbe.HTTPGet.Port.IntVal).To(Equal(int32(9696)))
-				Expect(httpdContainer.VolumeMounts).To(HaveLen(7))
+				Expect(httpdContainer.VolumeMounts).To(HaveLen(8))
 				Expect(httpdContainer.Image).To(Equal(util.GetEnvVar("RELATED_IMAGE_NEUTRON_API_IMAGE_URL_DEFAULT", neutronv1.NeutronAPIContainerImage)))
 			})
 		})
@@ -2201,13 +2214,13 @@ func getNeutronAPIControllerSuite(ml2MechanismDrivers []string) func() {
 				// WSGI is the default strategy (no neutron.openstack.org/wsgi
 				// annotation set in this test): a single httpd container
 				// mounts both its own 4 base mounts and the api container's
-				// 3 base mounts + 1 extraMount.
+				// 4 base mounts + 1 extraMount.
 				Expect(dp.Spec.Template.Spec.Containers).To(HaveLen(1))
 				// Get the neutron container
 				container := dp.Spec.Template.Spec.Containers[0]
 				// Fail if neutron doesn't have the right number of VolumeMounts
 				// entries
-				Expect(container.VolumeMounts).To(HaveLen(8))
+				Expect(container.VolumeMounts).To(HaveLen(9))
 				// Inspect VolumeMounts and make sure we have the Foo MountPath
 				// provided through extraMounts
 				th.AssertVolumeMountPathExists(neutronExtraMountsSecretName,
@@ -2344,10 +2357,7 @@ func getNeutronAPIControllerSuite(ml2MechanismDrivers []string) func() {
 						Name:      SecretName,
 						Namespace: GetNeutronAPI(neutronAPIName).Namespace,
 					},
-					Data: map[string][]byte{
-						"NeutronPassword": []byte("12345678"),
-						"transport_url":   []byte("rabbit://user@svc:1234"),
-					},
+					Data: neutronServiceSecretData(),
 				}
 				Expect(k8sClient.Create(ctx, secret)).Should(Succeed())
 				SimulateTransportURLReady(apiTransportURLName)
@@ -3602,9 +3612,7 @@ var _ = Describe("NeutronAPI controller - transport URL secret rotation", func()
 				Namespace: namespace,
 				Name:      newSecretName,
 			},
-			map[string][]byte{
-				"transport_url": []byte("rabbit://rotated-user:rotated-pass@rabbitmq/fake"),
-			},
+			transportURLSecretData("rabbit://rotated-user:rotated-pass@rabbitmq/fake"),
 		)
 		DeferCleanup(k8sClient.Delete, ctx, newSecret)
 

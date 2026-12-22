@@ -1945,29 +1945,30 @@ func (r *NeutronAPIReconciler) reconcileExternalOVNAgentSecret(
 	return nil
 }
 
-// getTransportURL returns both the transport URL and quorum queues setting from the transport URL secret
+// getTransportURL returns the transport URL and the oslo_messaging.conf
+// snippet from the transport URL secret. The snippet carries the
+// [oslo_messaging_rabbit] settings matching the RabbitMq cluster's queue
+// type.
 func (r *NeutronAPIReconciler) getTransportURL(
 	ctx context.Context,
 	h *helper.Helper,
 	instance *neutronv1beta1.NeutronAPI,
 	secretName *string,
-) (string, bool, error) {
+) (string, string, error) {
 	if secretName == nil || *secretName == "" {
-		return "", false, errTransportURLSecretNameNilOrEmpty
+		return "", "", errTransportURLSecretNameNilOrEmpty
 	}
 	transportURLSecret, _, err := secret.GetSecret(ctx, h, *secretName, instance.Namespace)
 	if err != nil {
-		return "", false, err
+		return "", "", err
 	}
 
 	transportURL, ok := transportURLSecret.Data["transport_url"]
 	if !ok {
-		return "", false, fmt.Errorf("transport_url %w Transport Secret", util.ErrNotFound)
+		return "", "", fmt.Errorf("transport_url %w Transport Secret", util.ErrNotFound)
 	}
 
-	quorumQueues := string(transportURLSecret.Data["quorumqueues"]) == "true"
-
-	return string(transportURL), quorumQueues, nil
+	return string(transportURL), string(transportURLSecret.Data[rabbitmqv1.TransportURLSecretOslomessagingSnippetKey]), nil
 }
 
 func (r *NeutronAPIReconciler) reconcileExternalSriovAgentSecret(
@@ -1977,7 +1978,7 @@ func (r *NeutronAPIReconciler) reconcileExternalSriovAgentSecret(
 	envVars *map[string]env.Setter,
 	transportURLSecretName string,
 ) error {
-	transportURL, quorumQueues, err := r.getTransportURL(ctx, h, instance, &transportURLSecretName)
+	transportURL, osloSnippet, err := r.getTransportURL(ctx, h, instance, &transportURLSecretName)
 	if err != nil {
 		err = r.deleteExternalSecret(ctx, h, instance, getSriovAgentSecretName(instance))
 		if err != nil {
@@ -1985,7 +1986,7 @@ func (r *NeutronAPIReconciler) reconcileExternalSriovAgentSecret(
 		}
 		return nil
 	}
-	err = r.ensureExternalSriovAgentSecret(ctx, h, instance, transportURL, quorumQueues, envVars)
+	err = r.ensureExternalSriovAgentSecret(ctx, h, instance, transportURL, osloSnippet, envVars)
 	if err != nil {
 		return fmt.Errorf("failed to ensure Neutron SR-IOV Agent external Secret: %w", err)
 	}
@@ -2015,8 +2016,8 @@ func (r *NeutronAPIReconciler) reconcileExternalDhcpAgentSecret(
 		}
 		return nil
 	}
-	quorumQueues := string(transportURLSecret.Data["quorumqueues"]) == "true"
-	err = r.ensureExternalDhcpAgentSecret(ctx, h, instance, string(transportURL), quorumQueues, envVars)
+	osloSnippet := string(transportURLSecret.Data[rabbitmqv1.TransportURLSecretOslomessagingSnippetKey])
+	err = r.ensureExternalDhcpAgentSecret(ctx, h, instance, string(transportURL), osloSnippet, envVars)
 	if err != nil {
 		return fmt.Errorf("failed to ensure Neutron DHCP Agent external Secret: %w", err)
 	}
@@ -2098,6 +2099,7 @@ func (r *NeutronAPIReconciler) ensureExternalSecret(
 	instance *neutronv1beta1.NeutronAPI,
 	secretName string,
 	templates map[string]string,
+	customData map[string]string,
 	templateParameters map[string]any,
 	envVars *map[string]env.Setter,
 ) error {
@@ -2112,6 +2114,7 @@ func (r *NeutronAPIReconciler) ensureExternalSecret(
 			Labels:             secretLabels,
 			ConfigOptions:      templateParameters,
 			AdditionalTemplate: templates,
+			CustomData:         customData,
 		},
 	}
 	err := secret.EnsureSecrets(ctx, h, instance, secrets, envVars)
@@ -2141,7 +2144,7 @@ func (r *NeutronAPIReconciler) ensureExternalOVNMetadataAgentSecret(
 	templateParameters["OVNDB_TLS"] = instance.Spec.TLS.Ovn.Enabled()
 
 	secretName := getMetadataAgentSecretName(instance)
-	return r.ensureExternalSecret(ctx, h, instance, secretName, templates, templateParameters, envVars)
+	return r.ensureExternalSecret(ctx, h, instance, secretName, templates, nil, templateParameters, envVars)
 }
 
 func (r *NeutronAPIReconciler) ensureExternalOVNAgentSecret(
@@ -2161,7 +2164,7 @@ func (r *NeutronAPIReconciler) ensureExternalOVNAgentSecret(
 	templateParameters["OVNDB_TLS"] = instance.Spec.TLS.Ovn.Enabled()
 
 	secretName := getOVNAgentSecretName(instance)
-	return r.ensureExternalSecret(ctx, h, instance, secretName, templates, templateParameters, envVars)
+	return r.ensureExternalSecret(ctx, h, instance, secretName, templates, nil, templateParameters, envVars)
 }
 
 func (r *NeutronAPIReconciler) ensureExternalSriovAgentSecret(
@@ -2169,7 +2172,7 @@ func (r *NeutronAPIReconciler) ensureExternalSriovAgentSecret(
 	h *helper.Helper,
 	instance *neutronv1beta1.NeutronAPI,
 	transportURL string,
-	quorumQueues bool,
+	osloSnippet string,
 	envVars *map[string]env.Setter,
 ) error {
 	templates := map[string]string{
@@ -2177,10 +2180,20 @@ func (r *NeutronAPIReconciler) ensureExternalSriovAgentSecret(
 	}
 	templateParameters := make(map[string]any)
 	templateParameters["transportURL"] = transportURL
-	templateParameters["QuorumQueues"] = quorumQueues
+	// The oslo_messaging.conf snippet carries the [oslo_messaging_rabbit]
+	// settings matching the RabbitMq cluster's queue type (quorum queues,
+	// stream fanout) and replaces the template-side rendering of those
+	// settings. The key is always set so the dataplane-side file mounts
+	// resolve: with an infra-operator that does not render the snippet yet
+	// the file is empty and the agent runs with the oslo.messaging defaults.
+	// The key name must match the edpm-ansible "*sriov*conf" file discovery
+	// pattern (see NeutronSriovAgentOslomessagingSnippetSecretKey).
+	customData := map[string]string{
+		neutronapi.NeutronSriovAgentOslomessagingSnippetSecretKey: osloSnippet,
+	}
 
 	secretName := getSriovAgentSecretName(instance)
-	return r.ensureExternalSecret(ctx, h, instance, secretName, templates, templateParameters, envVars)
+	return r.ensureExternalSecret(ctx, h, instance, secretName, templates, customData, templateParameters, envVars)
 }
 
 func (r *NeutronAPIReconciler) ensureExternalDhcpAgentSecret(
@@ -2188,7 +2201,7 @@ func (r *NeutronAPIReconciler) ensureExternalDhcpAgentSecret(
 	h *helper.Helper,
 	instance *neutronv1beta1.NeutronAPI,
 	transportURL string,
-	quorumQueues bool,
+	osloSnippet string,
 	envVars *map[string]env.Setter,
 ) error {
 	templates := map[string]string{
@@ -2196,10 +2209,20 @@ func (r *NeutronAPIReconciler) ensureExternalDhcpAgentSecret(
 	}
 	templateParameters := make(map[string]any)
 	templateParameters["transportURL"] = transportURL
-	templateParameters["QuorumQueues"] = quorumQueues
+	// The oslo_messaging.conf snippet carries the [oslo_messaging_rabbit]
+	// settings matching the RabbitMq cluster's queue type (quorum queues,
+	// stream fanout) and replaces the template-side rendering of those
+	// settings. The key is always set so the dataplane-side file mounts
+	// resolve: with an infra-operator that does not render the snippet yet
+	// the file is empty and the agent runs with the oslo.messaging defaults.
+	// The key name must match the edpm-ansible "*dhcp*conf" file discovery
+	// pattern (see NeutronDhcpAgentOslomessagingSnippetSecretKey).
+	customData := map[string]string{
+		neutronapi.NeutronDhcpAgentOslomessagingSnippetSecretKey: osloSnippet,
+	}
 
 	secretName := getDhcpAgentSecretName(instance)
-	return r.ensureExternalSecret(ctx, h, instance, secretName, templates, templateParameters, envVars)
+	return r.ensureExternalSecret(ctx, h, instance, secretName, templates, customData, templateParameters, envVars)
 }
 
 // generateServiceSecrets - create secrets which service configuration
@@ -2246,7 +2269,7 @@ func (r *NeutronAPIReconciler) generateServiceSecrets(
 		return err
 	}
 
-	transportURL, quorumQueues, err := r.getTransportURL(ctx, h, instance, &transportURLSecretName)
+	transportURL, osloSnippet, err := r.getTransportURL(ctx, h, instance, &transportURLSecretName)
 	if err != nil {
 		instance.Status.Conditions.Set(condition.FalseCondition(
 			condition.InputReadyCondition,
@@ -2256,6 +2279,16 @@ func (r *NeutronAPIReconciler) generateServiceSecrets(
 		))
 		return err
 	}
+
+	// The oslo_messaging.conf snippet carries the [oslo_messaging_rabbit]
+	// settings matching the RabbitMq cluster's queue type (quorum queues,
+	// stream fanout). Copying it into the config-data secret replaces the
+	// template-side rendering of those settings; a queue type change changes
+	// the snippet, the secret hash and therefore triggers a rollout. The key
+	// is always set so the deployment's SubPath mount resolves: with an
+	// infra-operator that does not render the snippet yet, the file is
+	// empty and the service runs with the oslo.messaging defaults.
+	customData[neutronapi.OslomessagingSnippetFileName] = osloSnippet
 
 	mc, err := memcachedv1.GetMemcachedByName(ctx, h, instance.Spec.MemcachedInstance, instance.Namespace)
 	if err != nil {
@@ -2277,7 +2310,6 @@ func (r *NeutronAPIReconciler) generateServiceSecrets(
 	templateParameters["MemcachedServersWithInet"] = mc.GetMemcachedServerListWithInetString()
 	templateParameters["MemcachedTLS"] = mc.GetMemcachedTLSSupport()
 	templateParameters["TimeOut"] = instance.Spec.APITimeout
-	templateParameters["QuorumQueues"] = quorumQueues
 	templateParameters["WSGI"] = neutronapi.IsWSGIEffective(ctx, h, instance, serviceLabels, serviceAnnotations)
 
 	notificationsTransportURL, _, err := r.getTransportURL(ctx, h, instance, notificationsTransportURLSecretName)

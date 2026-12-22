@@ -59,6 +59,12 @@ func GetVolumeMounts(
 	res := []corev1.VolumeMount{
 		{
 			Name:      "config",
+			MountPath: "/etc/neutron/neutron.conf.d/" + OslomessagingSnippetFileName,
+			SubPath:   OslomessagingSnippetFileName,
+			ReadOnly:  true,
+		},
+		{
+			Name:      "config",
 			MountPath: "/etc/neutron/neutron.conf.d/01-neutron.conf",
 			SubPath:   "01-neutron.conf",
 			ReadOnly:  true,

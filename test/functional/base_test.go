@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 	. "github.com/onsi/gomega" //revive:disable:dot-imports
+	rabbitmqv1 "github.com/openstack-k8s-operators/infra-operator/apis/rabbitmq/v1beta1"
 	condition "github.com/openstack-k8s-operators/lib-common/modules/common/condition"
 	neutronv1 "github.com/openstack-k8s-operators/neutron-operator/api/v1beta1"
 	"github.com/openstack-k8s-operators/neutron-operator/internal/neutronapi"
@@ -69,9 +70,9 @@ func SimulateTransportURLReady(name types.NamespacedName) {
 	if err != nil {
 		th.CreateSecret(
 			types.NamespacedName{Namespace: name.Namespace, Name: SecretName},
-			map[string][]byte{
-				"transport_url": []byte("rabbit://" + name.Name + "/fake"),
-			},
+			// The TransportURL controller always renders the snippet key;
+			// classic queue settings here match a Mirrored cluster.
+			transportURLSecretData("rabbit://"+name.Name+"/fake"),
 		)
 	}
 	logger.Info("Simulated TransportURL ready", "on", name)
@@ -201,13 +202,31 @@ func GetOVNDBCluster(name types.NamespacedName) *ovnv1.OVNDBCluster {
 	return instance
 }
 
+// transportURLSecretData returns the keys of a TransportURL secret as the
+// infra-operator TransportURL controller renders them for a Mirrored
+// (classic) queue type cluster. Functional tests build transport URL secrets
+// by hand instead of running the infra-operator controller.
+func transportURLSecretData(transportURL string) map[string][]byte {
+	return map[string][]byte{
+		"transport_url": []byte(transportURL),
+		rabbitmqv1.TransportURLSecretOslomessagingSnippetKey: rabbitmqv1.OslomessagingSnippet(rabbitmqv1.QueueTypeMirrored),
+	}
+}
+
+// neutronServiceSecretData returns the keys of the fused service/transport
+// secret the functional tests create for NeutronAPI: the transport URL keys
+// as the TransportURL controller renders them for a Mirrored queue type,
+// plus the service password.
+func neutronServiceSecretData() map[string][]byte {
+	data := transportURLSecretData("rabbit://user@svc:1234")
+	data["NeutronPassword"] = []byte("12345678")
+	return data
+}
+
 func CreateNeutronAPISecret(namespace string, name string) *corev1.Secret {
 	return th.CreateSecret(
 		types.NamespacedName{Namespace: namespace, Name: name},
-		map[string][]byte{
-			"NeutronPassword": []byte("12345678"),
-			"transport_url":   []byte("rabbit://user@svc:1234"),
-		},
+		neutronServiceSecretData(),
 	)
 }
 
@@ -289,11 +308,10 @@ func GetExtraMounts(nemName string, nemPath string) []map[string]any {
 
 // CreateNeutronAPIInvalidSecret creates a secret with an invalid password for testing
 func CreateNeutronAPIInvalidSecret(namespace string, name string) *corev1.Secret {
+	data := neutronServiceSecretData()
+	data["NeutronPassword"] = []byte("c^sometext02%text%text02$someText&")
 	return th.CreateSecret(
 		types.NamespacedName{Namespace: namespace, Name: name},
-		map[string][]byte{
-			"NeutronPassword": []byte("c^sometext02%text%text02$someText&"),
-			"transport_url":   []byte("rabbit://user@svc:1234"),
-		},
+		data,
 	)
 }
